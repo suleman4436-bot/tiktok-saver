@@ -1,0 +1,9 @@
+{
+  "mode": "yolo",
+  "granularity": "coarse",
+  "parallelization": false,
+  "commit_docs": true,
+  "model_profile": "balanced",
+  "response_language": "Roman Urdu",
+  "workflow": { "research": false, "plan_check": false, "verifier": true }
+}
