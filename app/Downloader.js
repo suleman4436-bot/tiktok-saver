@@ -28,6 +28,23 @@ function extractTikTokLink(text) {
   return hit || "";
 }
 
+// Same video? Ignores tracking params (?_r=, ?_t=, …), hash, case of host and trailing slash.
+// Also matches when the new link contains the loaded video's id.
+function normLink(value) {
+  try {
+    const u = new URL(String(value).trim());
+    return (u.hostname.toLowerCase().replace(/^(www|m)\./, "") + u.pathname.replace(/\/+$/, "")).toLowerCase();
+  } catch {
+    return String(value || "").trim().toLowerCase();
+  }
+}
+
+function sameTikTok(a, b, id) {
+  if (!a || !b) return false;
+  if (normLink(a) === normLink(b)) return true;
+  return !!id && /^\d+$/.test(id) && new RegExp("/" + id + "(?:\\D|$)").test(String(a));
+}
+
 // Resolves once the page has focus (or after `ms`, whichever comes first).
 function waitForFocus(ms) {
   if (document.hasFocus()) return Promise.resolve();
@@ -59,6 +76,8 @@ export default function Downloader() {
   const reqIdRef = useRef(0); // only the latest request may update state
   const freshIdRef = useRef(0); // only the latest fresh-start may apply its clipboard result
   const lastFreshRef = useRef(0); // debounce timestamp
+  // What is on screen right now: the fetched link and its status.
+  const shownRef = useRef({ link: "", id: "", status: "idle" }); // idle | loading | loaded | error
 
   const cancelRequest = useCallback(() => {
     reqIdRef.current++;
@@ -72,6 +91,7 @@ export default function Downloader() {
     async (value) => {
       const url = (value || "").trim();
       cancelRequest();
+      shownRef.current = { link: "", id: "", status: "idle" };
       setError("");
       setHint("");
       setData(null);
@@ -89,6 +109,7 @@ export default function Downloader() {
       abortRef.current = ctrl;
       setPulsePaste(false);
       setLoading(true);
+      shownRef.current = { link: url, id: "", status: "loading" };
       try {
         const res = await fetch("/api/tiktok", {
           method: "POST",
@@ -101,8 +122,10 @@ export default function Downloader() {
         if (myId !== reqIdRef.current) return;
         if (!res.ok) throw new Error(json.error || "Kuch ghalat ho gaya. Dobara try karein.");
         setData(json);
+        shownRef.current = { link: url, id: String(json.id || ""), status: "loaded" };
       } catch (e) {
         if (myId !== reqIdRef.current || e?.name === "AbortError") return;
+        shownRef.current = { link: url, id: "", status: "error" };
         setError(
           e instanceof TypeError
             ? "Internet connection check karein aur dobara try karein."
@@ -128,63 +151,85 @@ export default function Downloader() {
     [fetchInfo]
   );
 
-  // Fresh start: runs on first load and whenever the app comes back to the foreground.
-  const freshStart = useCallback(async () => {
-    const now = Date.now();
-    if (now - lastFreshRef.current < 1000) return; // visibilitychange + focus fire together
-    lastFreshRef.current = now;
-    const myFresh = ++freshIdRef.current;
-
-    // 1. Wipe everything from the previous visit.
+  const wipe = useCallback(() => {
     cancelRequest();
+    shownRef.current = { link: "", id: "", status: "idle" };
     setLink("");
     setData(null);
     setError("");
     setHint("");
     setLoading(false);
     setPulsePaste(false);
+  }, [cancelRequest]);
 
-    // 2. Share target (?text= / ?url= / ?title=) wins over the clipboard.
-    const params = new URLSearchParams(window.location.search);
-    const shared =
-      extractTikTokLink(params.get("url")) ||
-      extractTikTokLink(params.get("text")) ||
-      extractTikTokLink(params.get("title"));
-    if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
-    if (shared) {
-      loadLink(shared);
-      return;
-    }
+  // Runs on first load (initial = true) and whenever the app comes back to the foreground.
+  //  - First load / share target: always a fresh start.
+  //  - Resume: only a fresh start if the clipboard holds a DIFFERENT TikTok link than the
+  //    one on screen. Same link (already loaded or loading), no link, or blocked → keep as is.
+  const freshStart = useCallback(
+    async (initial) => {
+      const now = Date.now();
+      if (now - lastFreshRef.current < 1000) return; // visibilitychange + focus fire together
+      lastFreshRef.current = now;
+      const myFresh = ++freshIdRef.current;
 
-    // 3. Otherwise try the clipboard. Blocked/empty is silent: just highlight Paste.
-    //    readText() only works while the document has focus, and on resume
-    //    `visibilitychange` usually fires a moment before `focus` — so wait for it.
-    const readClipboard = async () => {
-      try {
-        if (navigator.clipboard && navigator.clipboard.readText) return await navigator.clipboard.readText();
-      } catch {}
-      return null;
-    };
-    await waitForFocus(1500);
-    if (myFresh !== freshIdRef.current) return;
-    let text = await readClipboard();
-    if (text === null && !document.hasFocus()) {
-      await waitForFocus(1500); // focus arrived late: one retry
+      if (initial) {
+        wipe();
+        // Share target (?text= / ?url= / ?title=) wins over the clipboard.
+        const params = new URLSearchParams(window.location.search);
+        const shared =
+          extractTikTokLink(params.get("url")) ||
+          extractTikTokLink(params.get("text")) ||
+          extractTikTokLink(params.get("title"));
+        if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
+        if (shared) {
+          loadLink(shared);
+          return;
+        }
+      }
+
+      // readText() only works while the document has focus, and on resume
+      // `visibilitychange` usually fires a moment before `focus` — so wait for it.
+      const readClipboard = async () => {
+        try {
+          if (navigator.clipboard && navigator.clipboard.readText) return await navigator.clipboard.readText();
+        } catch {}
+        return null;
+      };
+      await waitForFocus(1500);
       if (myFresh !== freshIdRef.current) return;
-      text = await readClipboard();
-    }
-    if (myFresh !== freshIdRef.current) return; // a newer fresh start took over
-    const found = extractTikTokLink(text);
-    if (found) loadLink(found);
-    else setPulsePaste(true);
-  }, [cancelRequest, loadLink]);
+      let text = await readClipboard();
+      if (text === null && !document.hasFocus()) {
+        await waitForFocus(1500); // focus arrived late: one retry
+        if (myFresh !== freshIdRef.current) return;
+        text = await readClipboard();
+      }
+      if (myFresh !== freshIdRef.current) return; // a newer fresh start took over
+      const found = extractTikTokLink(text);
+
+      if (initial) {
+        if (found) loadLink(found);
+        else setPulsePaste(true); // blocked/empty is silent: just highlight Paste
+        return;
+      }
+
+      // Resume
+      if (!found) return; // nothing new to show — keep the screen as it is
+      const shown = shownRef.current;
+      const busyOrDone = shown.status === "loaded" || shown.status === "loading";
+      if (busyOrDone && sameTikTok(found, shown.link, shown.id)) return; // same video — leave the card alone
+      wipe();
+      loadLink(found);
+    },
+    [wipe, loadLink]
+  );
 
   useEffect(() => {
-    freshStart();
+    freshStart(true);
     const onVisible = () => {
-      if (document.visibilityState === "visible") freshStart();
+      if (document.visibilityState === "visible") freshStart(false);
     };
-    const onFocus = () => freshStart();
+    const onFocus = () => freshStart(false);
     document.addEventListener("visibilitychange", onVisible);
     window.addEventListener("focus", onFocus);
     return () => {
