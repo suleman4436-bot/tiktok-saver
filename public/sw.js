@@ -1,5 +1,5 @@
 // TikSave simple service worker: caches the app shell, never caches API/downloads.
-const CACHE = "tiksave-v1";
+const CACHE = "tiksave-v2";
 const SHELL = ["/", "/manifest.json", "/icon-192.png", "/icon-512.png"];
 
 self.addEventListener("install", (e) => {

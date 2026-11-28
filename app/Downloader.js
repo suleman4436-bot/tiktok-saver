@@ -10,10 +10,36 @@ function fmt(n) {
   return String(n);
 }
 
+// Accepts tiktok.com, www./m./vm./vt.tiktok.com (any subdomain), rejects look-alikes.
+function isTikTokLink(value) {
+  try {
+    const u = new URL(String(value).trim());
+    const h = u.hostname.toLowerCase();
+    return /^https?:$/.test(u.protocol) && (h === "tiktok.com" || h.endsWith(".tiktok.com"));
+  } catch {
+    return false;
+  }
+}
+
 function extractTikTokLink(text) {
   if (!text) return "";
-  const m = String(text).match(/https?:\/\/[^\s"'<>]*tiktok\.com[^\s"'<>]*/i);
-  return m ? m[0] : "";
+  const matches = String(text).match(/https?:\/\/[^\s"'<>]+/gi) || [];
+  const hit = matches.map((m) => m.replace(/[)\].,!?]+$/, "")).find(isTikTokLink);
+  return hit || "";
+}
+
+// Resolves once the page has focus (or after `ms`, whichever comes first).
+function waitForFocus(ms) {
+  if (document.hasFocus()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(t);
+      window.removeEventListener("focus", done);
+      resolve();
+    };
+    const t = setTimeout(done, ms);
+    window.addEventListener("focus", done);
+  });
 }
 
 function dl(url, name) {
@@ -24,58 +50,149 @@ export default function Downloader() {
   const [link, setLink] = useState("");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState("");
+  const [hint, setHint] = useState("");
   const [data, setData] = useState(null);
+  const [pulsePaste, setPulsePaste] = useState(false);
   const [installEvt, setInstallEvt] = useState(null);
-  const autoRan = useRef(false);
 
-  const fetchInfo = useCallback(async (value) => {
-    const url = (value || "").trim();
-    setError("");
-    setData(null);
-    if (!url) {
-      setError("Pehle TikTok ka link paste karein.");
-      return;
-    }
-    if (!/tiktok\.com/i.test(url)) {
-      setError("Yeh TikTok ka link nahi lagta. Sahi link paste karein (tiktok.com wala).");
-      return;
-    }
-    setLoading(true);
-    try {
-      const res = await fetch("/api/tiktok", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ url }),
-      });
-      const json = await res.json().catch(() => ({}));
-      if (!res.ok) throw new Error(json.error || "Kuch ghalat ho gaya. Dobara try karein.");
-      setData(json);
-    } catch (e) {
-      setError(
-        e instanceof TypeError
-          ? "Internet connection check karein aur dobara try karein."
-          : e.message || "Kuch ghalat ho gaya. Dobara try karein."
-      );
-    } finally {
-      setLoading(false);
+  const abortRef = useRef(null); // in-flight /api/tiktok request
+  const reqIdRef = useRef(0); // only the latest request may update state
+  const freshIdRef = useRef(0); // only the latest fresh-start may apply its clipboard result
+  const lastFreshRef = useRef(0); // debounce timestamp
+
+  const cancelRequest = useCallback(() => {
+    reqIdRef.current++;
+    if (abortRef.current) {
+      abortRef.current.abort();
+      abortRef.current = null;
     }
   }, []);
 
-  // Share target: ?text= / ?url= / ?title=
-  useEffect(() => {
-    if (autoRan.current) return;
+  const fetchInfo = useCallback(
+    async (value) => {
+      const url = (value || "").trim();
+      cancelRequest();
+      setError("");
+      setHint("");
+      setData(null);
+      setLoading(false);
+      if (!url) {
+        setError("Pehle TikTok ka link paste karein.");
+        return;
+      }
+      if (!isTikTokLink(url)) {
+        setError("Yeh TikTok ka link nahi lagta. Sahi link paste karein (tiktok.com wala).");
+        return;
+      }
+      const myId = reqIdRef.current;
+      const ctrl = new AbortController();
+      abortRef.current = ctrl;
+      setPulsePaste(false);
+      setLoading(true);
+      try {
+        const res = await fetch("/api/tiktok", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url }),
+          signal: ctrl.signal,
+          cache: "no-store",
+        });
+        const json = await res.json().catch(() => ({}));
+        if (myId !== reqIdRef.current) return;
+        if (!res.ok) throw new Error(json.error || "Kuch ghalat ho gaya. Dobara try karein.");
+        setData(json);
+      } catch (e) {
+        if (myId !== reqIdRef.current || e?.name === "AbortError") return;
+        setError(
+          e instanceof TypeError
+            ? "Internet connection check karein aur dobara try karein."
+            : e.message || "Kuch ghalat ho gaya. Dobara try karein."
+        );
+      } finally {
+        if (myId === reqIdRef.current) {
+          setLoading(false);
+          abortRef.current = null;
+        }
+      }
+    },
+    [cancelRequest]
+  );
+
+  // Fill the box with a link and fetch it right away (never auto-downloads the file).
+  const loadLink = useCallback(
+    (found) => {
+      setLink(found);
+      setPulsePaste(false);
+      fetchInfo(found);
+    },
+    [fetchInfo]
+  );
+
+  // Fresh start: runs on first load and whenever the app comes back to the foreground.
+  const freshStart = useCallback(async () => {
+    const now = Date.now();
+    if (now - lastFreshRef.current < 1000) return; // visibilitychange + focus fire together
+    lastFreshRef.current = now;
+    const myFresh = ++freshIdRef.current;
+
+    // 1. Wipe everything from the previous visit.
+    cancelRequest();
+    setLink("");
+    setData(null);
+    setError("");
+    setHint("");
+    setLoading(false);
+    setPulsePaste(false);
+
+    // 2. Share target (?text= / ?url= / ?title=) wins over the clipboard.
     const params = new URLSearchParams(window.location.search);
     const shared =
       extractTikTokLink(params.get("url")) ||
       extractTikTokLink(params.get("text")) ||
       extractTikTokLink(params.get("title"));
+    if (window.location.search) window.history.replaceState(null, "", window.location.pathname);
     if (shared) {
-      autoRan.current = true;
-      setLink(shared);
-      fetchInfo(shared);
-      window.history.replaceState(null, "", "/");
+      loadLink(shared);
+      return;
     }
-  }, [fetchInfo]);
+
+    // 3. Otherwise try the clipboard. Blocked/empty is silent: just highlight Paste.
+    //    readText() only works while the document has focus, and on resume
+    //    `visibilitychange` usually fires a moment before `focus` — so wait for it.
+    const readClipboard = async () => {
+      try {
+        if (navigator.clipboard && navigator.clipboard.readText) return await navigator.clipboard.readText();
+      } catch {}
+      return null;
+    };
+    await waitForFocus(1500);
+    if (myFresh !== freshIdRef.current) return;
+    let text = await readClipboard();
+    if (text === null && !document.hasFocus()) {
+      await waitForFocus(1500); // focus arrived late: one retry
+      if (myFresh !== freshIdRef.current) return;
+      text = await readClipboard();
+    }
+    if (myFresh !== freshIdRef.current) return; // a newer fresh start took over
+    const found = extractTikTokLink(text);
+    if (found) loadLink(found);
+    else setPulsePaste(true);
+  }, [cancelRequest, loadLink]);
+
+  useEffect(() => {
+    freshStart();
+    const onVisible = () => {
+      if (document.visibilityState === "visible") freshStart();
+    };
+    const onFocus = () => freshStart();
+    document.addEventListener("visibilitychange", onVisible);
+    window.addEventListener("focus", onFocus);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisible);
+      window.removeEventListener("focus", onFocus);
+      cancelRequest();
+    };
+  }, [freshStart, cancelRequest]);
 
   // PWA: service worker + install prompt
   useEffect(() => {
@@ -97,13 +214,30 @@ export default function Downloader() {
 
   async function onPaste() {
     setError("");
+    setHint("");
+    let text = "";
     try {
-      const t = await navigator.clipboard.readText();
-      const found = extractTikTokLink(t) || t.trim();
-      setLink(found);
-      if (!found) setError("Clipboard khali hai. Pehle TikTok se link copy karein.");
+      text = await navigator.clipboard.readText();
     } catch {
-      setError("Clipboard tak rasai nahi mili. Box mein lamba daba kar Paste karein.");
+      setPulsePaste(false);
+      setHint("Box mein lamba daba kar Paste karein — link aate hi video khud load ho jayegi.");
+      document.getElementById("link")?.focus();
+      return;
+    }
+    const found = extractTikTokLink(text);
+    if (found) {
+      loadLink(found);
+    } else {
+      setHint("Clipboard mein TikTok link nahi mila. TikTok mein Share → Copy link karke wapas aayein.");
+    }
+  }
+
+  // Long-press paste directly into the box also fetches automatically.
+  function onInputPaste(e) {
+    const found = extractTikTokLink(e.clipboardData?.getData("text"));
+    if (found) {
+      e.preventDefault();
+      loadLink(found);
     }
   }
 
@@ -145,9 +279,10 @@ export default function Downloader() {
           placeholder="https://vm.tiktok.com/..."
           value={link}
           onChange={(e) => setLink(e.target.value)}
+          onPaste={onInputPaste}
         />
         <div className="row">
-          <button type="button" className="btn ghost" onClick={onPaste} disabled={loading}>
+          <button type="button" className={`btn ghost${pulsePaste ? " pulse" : ""}`} onClick={onPaste}>
             📋 Paste
           </button>
           <button type="submit" className="btn primary" disabled={loading}>
@@ -155,6 +290,10 @@ export default function Downloader() {
           </button>
         </div>
         {loading && <p className="hint">Video dhoond rahe hain… thora intezar karein</p>}
+        {pulsePaste && !hint && !error && (
+          <p className="hint">TikTok se link copy karke 📋 Paste dabayein</p>
+        )}
+        {hint && <p className="hint">{hint}</p>}
         {error && (
           <p className="error" role="alert">
             ⚠ {error}

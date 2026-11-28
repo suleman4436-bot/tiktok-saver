@@ -169,3 +169,17 @@ h1 { margin: 0; font-size: 26px; letter-spacing: -0.5px; }
 }
 
 .row > *, .result > * { min-width: 0; }
+
+/* Soft pulse to draw attention to Paste when the clipboard had no TikTok link */
+.btn.pulse {
+  border-color: var(--cyan);
+  color: var(--cyan);
+  animation: pastePulse 1.6s ease-in-out infinite;
+}
+@keyframes pastePulse {
+  0%, 100% { box-shadow: 0 0 0 0 rgba(37, 244, 238, .55); }
+  50% { box-shadow: 0 0 0 8px rgba(37, 244, 238, 0); }
+}
+@media (prefers-reduced-motion: reduce) {
+  .btn.pulse { animation: none; box-shadow: 0 0 0 3px rgba(37, 244, 238, .45); }
+}
